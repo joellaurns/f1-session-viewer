@@ -94,3 +94,6 @@ the app under a path, or render the preview inside an iframe. The app now handle
 - **Set `SECRET_KEY`** in the environment for anything beyond local use; it signs the session cookie.
 - **Needs internet.** Tailwind CSS, Chart.js and the fonts load from CDNs, and race data comes from OpenF1.
 - OpenF1 is rate limited. The server retries on `429` and caches responses, so revisiting a race is instant.
+- The year selector is generated from the current year back through 2023 (OpenF1's earliest data).
+  Grands Prix are listed newest first and only include weekends whose race session has started, so
+  the latest completed race is always at the top.

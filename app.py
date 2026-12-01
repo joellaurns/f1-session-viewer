@@ -172,7 +172,15 @@ def _configure_session_cookie():
 
 
 OPENF1 = "https://api.openf1.org/v1"
-YEARS = ["2025", "2024", "2023", "2022"]
+
+
+def _season_years():
+    """Years OpenF1 actually has data for, newest first."""
+    latest = datetime.now(timezone.utc).year
+    return [str(year) for year in range(latest, 2022, -1)]
+
+
+YEARS = _season_years()
 
 
 # ── OpenF1 client ────────────────────────────────────────────────────────────
@@ -213,7 +221,22 @@ def openf1(path, retries=3, delay=0.8, nocache=False, **params):
 
 
 def get_meetings(year):
-    return sorted(openf1("/meetings", year=year), key=lambda m: m["meeting_key"])
+    """Race weekends that have already started, newest first.
+
+    The results page only has data after a race session exists, so upcoming
+    GPs and cancelled/test weekends are not useful entries in the dropdown.
+    """
+    now = datetime.now(timezone.utc)
+    return [
+        {
+            "meeting_key": race["meeting_key"],
+            "meeting_name": race["meeting_name"],
+            "year": race["year"],
+            "date_start": race["start"].isoformat(),
+        }
+        for race in reversed(get_season_races(year))
+        if race["start"] <= now
+    ]
 
 
 def get_race_session(meeting_key):
@@ -520,7 +543,12 @@ def inject_user():
 
 @app.route("/")
 def home():
-    return render_template("home.html", year_options=[{"value": y, "label": y} for y in YEARS])
+    year_options = [{"value": year, "label": year} for year in YEARS]
+    return render_template(
+        "home.html",
+        year_options=year_options,
+        default_year=YEARS[0] if YEARS else "",
+    )
 
 
 @app.get("/healthz")

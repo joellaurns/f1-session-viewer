@@ -43,7 +43,7 @@
           data-meetings-url="{{ url_for('api_meetings') }}"
           data-race-session-url="{{ url_for('api_race_session', meeting_key=0) }}"
           data-results-url="{{ url_for('results', meeting_key=0) }}">
-      {{ ui.dropdown('Year', 'year', options=year_options, placeholder='Select year') }}
+      {{ ui.dropdown('Year', 'year', options=year_options, value=default_year, placeholder='Select year') }}
 
       <div class="relative">
         {{ ui.dropdown('Grand Prix', 'meeting', placeholder='Select a year first', disabled=True) }}
