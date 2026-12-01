@@ -53,9 +53,15 @@
             <span class="text-[#F0F2F5]">{{ email }}</span>.
           </p>
         </div>
-        <div class="self-center bg-white p-3 rounded-lg shadow-lg">
-          <img src="{{ qr_data }}" alt="QR code to add this account to Microsoft Authenticator" width="176" height="176" class="block w-44 h-44" />
+        {% if qr_svg %}
+        <div class="self-center bg-white p-3 rounded-lg shadow-lg w-44 h-44" role="img" aria-label="QR code to add this account to Microsoft Authenticator">
+          {{ qr_svg|safe }}
         </div>
+        {% else %}
+        <p class="text-[#8A95A3] text-xs leading-relaxed text-center">
+          The QR code couldn't be generated here. Enter the key below in your authenticator app instead.
+        </p>
+        {% endif %}
         <div class="flex flex-col gap-1.5">
           <p class="text-[10px] font-semibold uppercase tracking-widest text-[#8A95A3]">Can't scan? Enter this key</p>
           <code class="font-mono text-xs text-[#F0F2F5] bg-[#1C2330] border border-[rgba(255,255,255,0.08)] rounded-md px-3 py-2 break-all">{{ secret }}</code>

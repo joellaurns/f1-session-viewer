@@ -20,7 +20,7 @@ On Debian/Ubuntu you may first need `sudo apt install python3-venv`.
 
 ```
 app.py             routes, OpenF1 client (with retries + caching), auth flow, predictions
-auth.py            password policy, in-memory accounts, TOTP enrolment/verification
+auth.py            password policy, SQLite-backed accounts, TOTP enrolment/verification
 templates/         Jinja pages (_ui.html holds the shared buttons, inputs, badges)
 static/            style.css and one small script per page
 requirements.txt   Flask, requests, segno (QR codes)
@@ -28,11 +28,13 @@ requirements.txt   Flask, requests, segno (QR codes)
 
 ## Authentication
 
-Accounts live in memory for now, so they disappear when the server restarts. Passwords are compared
-as-is; persistence and password hashing are the next step (the call sites are already separated in
-`auth.py`). Every account must enrol a TOTP authenticator before it is created — **Microsoft
-Authenticator** works out of the box: scan the QR code shown at sign-up, or type the displayed key
-into the app manually. Signing in then requires the current 6-digit code.
+Accounts and unfinished sign-ups are stored in a small SQLite database (`instance/auth.sqlite3` by
+default, or `AUTH_DB`). That means they survive restarts and are shared by every worker process, so
+the sign-up verification step works even when the host runs more than one process. Passwords are
+still compared as-is; swapping in `security.py`'s Argon2id hashing is the next step. Every account
+must enrol a TOTP authenticator before it is created — **Microsoft Authenticator** works out of the
+box: scan the QR code shown at sign-up, or type the displayed key into the app manually. Signing in
+then requires the current 6-digit code.
 
 Password policy:
 
@@ -45,12 +47,32 @@ Password policy:
 
 Failed codes and passwords are throttled: five failures lock the account for five minutes, and a
 TOTP code can't be replayed. Codes are accepted with one 30-second step of clock drift. An unfinished
-sign-up lives only in server memory for ten minutes, so restarting the server means starting
-enrolment again.
+sign-up is kept in the database for ten minutes, so it also survives a restart or a different worker
+process.
+
+## Deploying (EduCloud and similar hosts)
+
+Managed hosts commonly put a reverse proxy in front of Flask, run several worker processes, expose
+the app under a path, or render the preview inside an iframe. The app now handles those cases:
+
+- `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-Prefix` are honoured, so `url_for()`,
+  redirects and links keep the host's scheme/host/path. If a host forwards a prefix only in the URL
+  without an `X-Forwarded-Prefix` header, set **`URL_PREFIX=/your/prefix`**.
+- The session cookie's `Secure` flag follows the request scheme. Force it with
+  `SESSION_COOKIE_SECURE=1` (or `0`) if the proxy does not report HTTPS. On HTTPS the cookie is
+  `SameSite=None; Secure` so the sign-up and 2FA redirects also work inside an HTTPS preview iframe.
+- Accounts and pending sign-ups live in SQLite, so they are shared across workers and survive
+  restarts. Set `AUTH_DB` to a writable path if the app directory is read-only.
+- `SECRET_KEY` is used when set. Otherwise a key is generated once in
+  `instance/secret_key` (or `SECRET_KEY_FILE`) so every worker and restart signs cookies the same way.
+- `python app.py` binds `0.0.0.0:$PORT` (`HOST`/`PORT` override the defaults) for hosts that start the
+  process directly.
+- **`GET /healthz`** checks the auth database and QR support; `GET /healthz?openf1=1` also tests
+  outbound access to OpenF1. If QR support is missing, sign-up still works and shows the manual
+  authenticator key instead of failing.
 
 ## Notes
 
-- **Set `SECRET_KEY`** in the environment for anything beyond local use; it signs the session
-  cookie. Behind HTTPS, also set `SESSION_COOKIE_SECURE=1`.
+- **Set `SECRET_KEY`** in the environment for anything beyond local use; it signs the session cookie.
 - **Needs internet.** Tailwind CSS, Chart.js and the fonts load from CDNs, and race data comes from OpenF1.
 - OpenF1 is rate limited. The server retries on `429` and caches responses, so revisiting a race is instant.

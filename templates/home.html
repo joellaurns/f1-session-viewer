@@ -39,7 +39,10 @@
 
     <!-- Selector card -->
     {% call ui.card('p-6') %}
-    <form id="home-form" class="flex flex-col gap-5">
+    <form id="home-form" class="flex flex-col gap-5"
+          data-meetings-url="{{ url_for('api_meetings') }}"
+          data-race-session-url="{{ url_for('api_race_session', meeting_key=0) }}"
+          data-results-url="{{ url_for('results', meeting_key=0) }}">
       {{ ui.dropdown('Year', 'year', options=year_options, placeholder='Select year') }}
 
       <div class="relative">

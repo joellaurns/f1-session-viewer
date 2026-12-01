@@ -8,6 +8,16 @@ const submitError = document.getElementById('submit-error');
 const submit = document.getElementById('submit');
 const submitLabel = submit.textContent;
 
+// URLs come from Flask's url_for, so they keep any path prefix the host mounts
+// the app under (EduCloud proxies often use one).
+const meetingsUrl = form.dataset.meetingsUrl;
+const raceSessionUrl = form.dataset.raceSessionUrl;
+const resultsUrl = form.dataset.resultsUrl;
+
+function withMeetingKey(template, key) {
+  return template.replace(/0$/, encodeURIComponent(key));
+}
+
 let loading = false;
 let submitting = false;
 let latest = 0; // ignore responses from a year that is no longer selected
@@ -32,7 +42,7 @@ async function loadMeetings() {
   update();
 
   try {
-    const res = await fetch(`/api/meetings?year=${encodeURIComponent(year.value)}`);
+    const res = await fetch(`${meetingsUrl}?year=${encodeURIComponent(year.value)}`);
     const data = await res.json();
     if (request !== latest) return;
     if (!res.ok) throw new Error(data.error || 'Failed to load.');
@@ -70,10 +80,10 @@ form.addEventListener('submit', async (e) => {
   submit.innerHTML = spinnerSvg(16) + 'Loading…';
 
   try {
-    const res = await fetch(`/api/race-session/${encodeURIComponent(meeting.value)}`);
+    const res = await fetch(withMeetingKey(raceSessionUrl, meeting.value));
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Failed to load session.');
-    location.href = `/results/${encodeURIComponent(meeting.value)}`;
+    location.href = withMeetingKey(resultsUrl, meeting.value);
   } catch (err) {
     submitError.textContent = err.message;
     submitError.hidden = false;

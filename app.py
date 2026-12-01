@@ -1,20 +1,174 @@
 import os
 import re
+import secrets
+import tempfile
 import time
 from functools import wraps
 
 import requests
 from flask import Flask, abort, jsonify, make_response, redirect, render_template, request, session, url_for
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 import auth
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "dev-only-secret-change-me")
+
+
+def _load_secret_key():
+    """Return a stable signing key, even when SECRET_KEY is not configured.
+
+    On a host with more than one worker, a random per-process key would make
+    every session cookie invalid as soon as a request landed on another worker
+    (sign-up, 2FA, login and predictions would all appear broken). Persisting a
+    generated key next to the app keeps the cookie valid across workers and
+    restarts. SECRET_KEY still wins when it is set.
+    """
+    configured = os.environ.get("SECRET_KEY")
+    if configured:
+        return configured
+
+    path = os.environ.get("SECRET_KEY_FILE")
+    if not path:
+        path = os.path.join(app.instance_path, "secret_key")
+        try:
+            directory = os.path.dirname(os.path.abspath(path))
+            os.makedirs(directory, exist_ok=True)
+            if not os.access(directory, os.W_OK):
+                raise OSError
+        except OSError:
+            # Read-only application directory: use a shared temp file so
+            # workers still agree on the key.
+            path = os.path.join(tempfile.gettempdir(), "f1-session-viewer-secret-key")
+    try:
+        directory = os.path.dirname(os.path.abspath(path))
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                stored = fh.read().strip()
+            if stored:
+                return stored
+        except FileNotFoundError:
+            pass
+
+        key = secrets.token_hex(32)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            # Another worker won the race; use the key it wrote. The file may
+            # exist for a moment before its contents are flushed, so retry.
+            for _ in range(10):
+                with open(path, encoding="utf-8") as fh:
+                    stored = fh.read().strip()
+                if stored:
+                    return stored
+                time.sleep(0.05)
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(key)
+            return key
+    except OSError:
+        pass
+
+    # Read-only filesystem and no SECRET_KEY: sessions last for this process.
+    return secrets.token_hex(32)
+
+
+app.secret_key = _load_secret_key()
+
+
+class _PrefixMiddleware:
+    """Serve the app under URL_PREFIX even if the proxy does not strip it.
+
+    Most proxies send X-Forwarded-Prefix (handled by ProxyFix below), but a
+    few only expose a sub-path and forward the prefix as part of PATH_INFO.
+    Setting URL_PREFIX=/f1 makes url_for() generate /f1/... URLs and also
+    accepts unprefixed requests, so the app works either way.
+    """
+
+    def __init__(self, wsgi_app, prefix):
+        self.wsgi_app = wsgi_app
+        self.prefix = prefix
+
+    def __call__(self, environ, start_response):
+        prefix = self.prefix
+        script_name = environ.get("SCRIPT_NAME", "")
+        path = environ.get("PATH_INFO", "")
+
+        if prefix:
+            if path == prefix or path.startswith(prefix + "/"):
+                environ["PATH_INFO"] = path[len(prefix):] or "/"
+            if not (script_name == prefix or script_name.startswith(prefix + "/")):
+                environ["SCRIPT_NAME"] = script_name.rstrip("/") + prefix
+
+        return self.wsgi_app(environ, start_response)
+
+
+# EduCloud (like most hosts) terminates TLS and may mount the app under a
+# path prefix. Without this, url_for(), redirects and the session cookie all
+# point at the proxy's root and every form round-trip fails.
+app.wsgi_app = ProxyFix(
+    app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1, x_prefix=1
+)
+
+_url_prefix = (os.environ.get("URL_PREFIX") or "").strip()
+if _url_prefix:
+    if not _url_prefix.startswith("/"):
+        _url_prefix = "/" + _url_prefix
+    _url_prefix = _url_prefix.rstrip("/")
+    if _url_prefix:
+        # ProxyFix runs first so a real X-Forwarded-Prefix still wins; the
+        # wrapper only adds a prefix when the proxy did not supply one.
+        app.wsgi_app = ProxyFix(
+            _PrefixMiddleware(app.wsgi_app, _url_prefix),
+            x_for=1,
+            x_proto=1,
+            x_host=1,
+            x_port=1,
+            x_prefix=1,
+        )
+
 app.config.update(
+    # A unique name avoids clashes with other Flask apps hosted on the same
+    # EduCloud domain; their "session" cookies would otherwise overwrite ours.
+    SESSION_COOKIE_NAME="f1_session",
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE") == "1",
+    SESSION_COOKIE_SECURE=False,
 )
+
+# "1"/"true" or "0"/"false" force the Secure flag; otherwise it follows the
+# actual request scheme (after ProxyFix), so the same build works over HTTP in
+# a preview URL and over HTTPS in production.
+_secure_override = os.environ.get("SESSION_COOKIE_SECURE")
+if _secure_override is not None:
+    _secure_override = _secure_override.strip()
+    if not _secure_override:
+        _secure_override = None
+    else:
+        _secure_override = _secure_override.lower() in {"1", "true", "yes", "on"}
+
+
+def _request_is_https():
+    if request.is_secure:
+        return True
+    # Some proxies only send the RFC 7239 Forwarded header.
+    forwarded = request.headers.get("Forwarded", "")
+    return "proto=https" in forwarded.lower()
+
+
+@app.before_request
+def _configure_session_cookie():
+    secure = _secure_override if _secure_override is not None else _request_is_https()
+    app.config["SESSION_COOKIE_SECURE"] = secure
+
+    # EduCloud previews are often rendered in an iframe on another site.
+    # Browsers do not send SameSite=Lax cookies in that third-party context,
+    # which silently loses pending sign-ups and 2FA logins between the form
+    # POST and the redirect. SameSite=None keeps those flows working; it is
+    # only valid together with Secure (i.e. over HTTPS).
+    app.config["SESSION_COOKIE_SAMESITE"] = "None" if secure else "Lax"
+
 
 OPENF1 = "https://api.openf1.org/v1"
 YEARS = ["2025", "2024", "2023", "2022"]
@@ -133,6 +287,33 @@ def inject_user():
 @app.route("/")
 def home():
     return render_template("home.html", year_options=[{"value": y, "label": y} for y in YEARS])
+
+
+@app.get("/healthz")
+def healthz():
+    """Small deployment check: /healthz?openf1=1 also tests outbound access."""
+    checks = {}
+    try:
+        checks["auth_db"] = auth.check_database()
+    except Exception as exc:
+        checks["auth_db"] = f"error: {type(exc).__name__}"
+
+    try:
+        import segno  # noqa: F401
+        checks["qr"] = "ok"
+    except Exception as exc:
+        checks["qr"] = f"error: {type(exc).__name__}"
+
+    if request.args.get("openf1") == "1":
+        try:
+            res = requests.get(
+                f"{OPENF1}/meetings", params={"year": YEARS[0]}, timeout=5
+            )
+            checks["openf1"] = "ok" if res.ok else f"error: HTTP {res.status_code}"
+        except Exception as exc:
+            checks["openf1"] = f"error: {type(exc).__name__}"
+
+    return jsonify(ok=all(value == "ok" for value in checks.values()), checks=checks)
 
 
 @app.route("/results/<int:meeting_key>")
@@ -333,7 +514,7 @@ def signup_verify():
         errors=errors,
         otpauth_uri=uri,
         secret=auth.format_secret(pending["secret"]),
-        qr_data=auth.qr_data_uri(uri),
+        qr_svg=auth.qr_svg(uri),
     )
 
 
@@ -440,4 +621,14 @@ def predictions():
         error=error,
         history=history,
         total_points=sum(p["points"] or 0 for p in history),
+    )
+
+
+if __name__ == "__main__":
+    # Some hosts start the app with `python app.py` instead of `flask run`.
+    # Bind all interfaces and honour the port they provide.
+    app.run(
+        host=os.environ.get("HOST", "0.0.0.0"),
+        port=int(os.environ.get("PORT", "5000")),
+        debug=os.environ.get("FLASK_DEBUG", "").lower() in {"1", "true", "yes", "on"},
     )
