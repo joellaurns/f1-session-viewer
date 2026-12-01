@@ -7,7 +7,7 @@ document.querySelectorAll('#podium > div').forEach((field) => {
   if (!select || !hint) return;
 
   function update() {
-    const driver = drivers.find((d) => d.name === select.value);
+    const driver = drivers.find((d) => String(d.number) === select.value);
     hint.hidden = !driver;
     if (!driver) return;
     hint.children[0].style.background = driver.colour;

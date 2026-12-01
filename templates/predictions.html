@@ -31,18 +31,89 @@
       </div>
     </div>
 
-    <!-- Upcoming GP — Predict the Podium -->
+    <!-- Current race — Predict the Podium -->
     {% call ui.card() %}
       <div class="px-5 py-4 border-b border-[rgba(255,255,255,0.08)] flex items-center justify-between gap-3">
         <div>
-          <p class="text-[10px] font-semibold uppercase tracking-widest text-[#3A4455] mb-0.5">Next Race</p>
-          <h2 class="font-display font-semibold text-lg uppercase tracking-wide text-[#F0F2F5]">Singapore Grand Prix 2026</h2>
+          <p class="text-[10px] font-semibold uppercase tracking-widest text-[#3A4455] mb-0.5">{{ race_label }}</p>
+          <h2 class="font-display font-semibold text-lg uppercase tracking-wide text-[#F0F2F5]">
+            {% if race %}{{ race.meeting_name }} {{ race.year }}{% else %}No race scheduled{% endif %}
+          </h2>
+          {% if race %}
+          <p class="font-mono text-[10px] text-[#3A4455] mt-0.5">Lights out {{ race.start.strftime('%d %b %Y · %H:%M UTC') }}</p>
+          {% endif %}
         </div>
-        {{ ui.badge('open') }}
+        {{ ui.badge(current_status) }}
       </div>
 
       <div class="p-5">
-        {% if submitted %}
+        {% if not race %}
+        {% if error %}
+        <p class="text-xs text-[#E8002D]">{{ error }}</p>
+        {% else %}
+        <p class="text-[#8A95A3] text-sm">There is no upcoming race on the calendar right now. Check back when the next season is published.</p>
+        {% endif %}
+
+        {% elif locked %}
+        <div class="flex flex-col gap-4">
+          {% if submitted %}
+          <div class="flex items-start gap-3 rounded-lg bg-[#1F170D] border border-[rgba(245,158,11,0.2)] p-4">
+            <svg class="shrink-0 mt-0.5" width="18" height="18" viewBox="0 0 18 18" fill="none">
+              <rect x="4" y="8" width="10" height="7" rx="1.5" stroke="#fbbf24" stroke-width="1.4" />
+              <path d="M6 8V6a3 3 0 0 1 6 0v2" stroke="#fbbf24" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+            <div>
+              <p class="text-[#fbbf24] text-sm font-medium">Prediction locked</p>
+              <p class="text-[#8A95A3] text-xs mt-0.5">
+                {% if race_state == 'live' %}The race is under way — your podium pick is locked in.
+                {% elif actual %}This race has finished — your prediction is now scored below.
+                {% else %}This race has finished — results are being finalised.{% endif %}
+              </p>
+            </div>
+          </div>
+          <div class="flex flex-col gap-2">
+            {% for driver in picks %}
+            <div class="flex items-center gap-3 px-1">
+              <span class="text-base">{{ medals[loop.index0] }}</span>
+              <span class="w-2 h-2 rounded-full shrink-0" style="background: {{ driver.colour }}"></span>
+              <span class="text-sm text-[#F0F2F5]">{{ driver.name }}</span>
+              <span class="text-xs text-[#3A4455]">{{ driver.team }}</span>
+            </div>
+            {% endfor %}
+          </div>
+          {% else %}
+          <div class="flex items-start gap-3 rounded-lg bg-[#1F170D] border border-[rgba(245,158,11,0.2)] p-4">
+            <svg class="shrink-0 mt-0.5" width="18" height="18" viewBox="0 0 18 18" fill="none">
+              <rect x="4" y="8" width="10" height="7" rx="1.5" stroke="#fbbf24" stroke-width="1.4" />
+              <path d="M6 8V6a3 3 0 0 1 6 0v2" stroke="#fbbf24" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+            <div>
+              <p class="text-[#fbbf24] text-sm font-medium">Predictions closed</p>
+              <p class="text-[#8A95A3] text-xs mt-0.5">You didn't submit a podium prediction for this race.</p>
+            </div>
+          </div>
+          {% endif %}
+
+          {% if actual %}
+          <div class="flex flex-col gap-2">
+            <p class="text-[10px] font-semibold uppercase tracking-widest text-[#3A4455]">Actual podium</p>
+            {% for driver in actual %}
+            <div class="flex items-center gap-3 px-1">
+              <span class="text-base">{{ medals[loop.index0] }}</span>
+              <span class="w-2 h-2 rounded-full shrink-0" style="background: {{ driver.colour }}"></span>
+              <span class="text-sm text-[#F0F2F5]">{{ driver.name }}</span>
+              <span class="text-xs text-[#3A4455]">{{ driver.team }}</span>
+            </div>
+            {% endfor %}
+          </div>
+          {% endif %}
+
+          {% if submitted and current_points is not none %}
+          <p class="text-xs text-[#8A95A3]">Your score for this race: <span class="font-mono text-[#F0F2F5]">+{{ current_points }} pts</span></p>
+          {% endif %}
+        </div>
+
+        {% elif submitted %}
         <div class="flex flex-col gap-4">
           <div class="flex items-start gap-3 rounded-lg bg-[#0D1F14] border border-[rgba(34,197,94,0.2)] p-4">
             <svg class="shrink-0 mt-0.5" width="18" height="18" viewBox="0 0 18 18" fill="none">
@@ -51,30 +122,32 @@
             </svg>
             <div>
               <p class="text-[#4ade80] text-sm font-medium">Prediction submitted!</p>
-              <p class="text-[#8A95A3] text-xs mt-0.5">Your podium pick for the Singapore Grand Prix has been saved.</p>
+              <p class="text-[#8A95A3] text-xs mt-0.5">Your podium pick for the {{ race.meeting_name }} has been saved.</p>
             </div>
           </div>
           <div class="flex flex-col gap-2">
-            {% for pick in picks %}
-            {% set d = DRIVERS_BY_NAME.get(pick) %}
+            {% for driver in picks %}
             <div class="flex items-center gap-3 px-1">
               <span class="text-base">{{ medals[loop.index0] }}</span>
-              <span class="w-2 h-2 rounded-full shrink-0" style="background: {{ d.colour if d else '#3A4455' }}"></span>
-              <span class="text-sm text-[#F0F2F5]">{{ pick }}</span>
-              <span class="text-xs text-[#3A4455]">{{ d.team if d }}</span>
+              <span class="w-2 h-2 rounded-full shrink-0" style="background: {{ driver.colour }}"></span>
+              <span class="text-sm text-[#F0F2F5]">{{ driver.name }}</span>
+              <span class="text-xs text-[#3A4455]">{{ driver.team }}</span>
             </div>
             {% endfor %}
           </div>
           <a href="{{ url_for('predictions', edit=1) }}" class="text-xs text-[#8A95A3] hover:text-[#F0F2F5] underline underline-offset-2 text-left transition-colors duration-150 w-fit">Edit prediction</a>
         </div>
 
+        {% elif not driver_options %}
+        <p class="text-[#8A95A3] text-sm">The driver lineup for this race isn't available yet. Check back soon.</p>
+
         {% else %}
         <form method="post" class="flex flex-col gap-5">
-          <p class="text-[#8A95A3] text-sm">Predict the podium for the Singapore Grand Prix. Closes at race start.</p>
+          <p class="text-[#8A95A3] text-sm">Predict the podium for the {{ race.meeting_name }}. Closes at race start.</p>
 
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-4" id="podium">
             {% for label, color in [('🥇 1st Place', '#fbbf24'), ('🥈 2nd Place', '#94a3b8'), ('🥉 3rd Place', '#f97316')] %}
-            {% call ui.dropdown(label, 'p' ~ loop.index, 'p' ~ loop.index, driver_options, picks[loop.index0], 'Select driver', label_color=color) %}
+            {% call ui.dropdown(label, 'p' ~ loop.index, 'p' ~ loop.index, driver_options, form_picks[loop.index0], 'Select driver', label_color=color) %}
             <div class="flex items-center gap-1.5 px-1" data-hint hidden>
               <span class="w-2 h-2 rounded-full shrink-0"></span>
               <span class="text-[10px] text-[#8A95A3] truncate"></span>
@@ -97,6 +170,7 @@
         <h2 class="font-display font-semibold text-lg uppercase tracking-wide text-[#F0F2F5]">Past Predictions</h2>
       </div>
 
+      {% if history %}
       <div class="divide-y divide-[rgba(255,255,255,0.05)]">
         {% for pred in history %}
         <div class="px-5 py-4 hover:bg-white/[0.02] transition-colors duration-100">
@@ -114,29 +188,27 @@
           </div>
 
           <div class="grid grid-cols-3 gap-2">
-            {% for pick in pred.picks %}
+            {% for driver in pred.picks %}
             {% set i = loop.index0 %}
-            {% set driver = DRIVERS_BY_NAME.get(pick) %}
             {% set actual = pred.actual[i] if pred.actual else none %}
-            {% set actual_driver = DRIVERS_BY_NAME.get(actual) if actual else none %}
-            {% set match = actual == pick %}
+            {% set match = actual and actual.number == driver.number %}
             <div class="flex flex-col gap-1.5">
               <span class="text-[10px] font-semibold uppercase tracking-widest text-[#3A4455]">{{ places[i] }}</span>
               <!-- Pick -->
               <div class="flex items-center gap-1.5 rounded-md px-2 py-1.5 border {{ ('bg-[rgba(34,197,94,0.06)] border-[rgba(34,197,94,0.15)]' if match else 'bg-[rgba(232,0,45,0.04)] border-[rgba(232,0,45,0.1)]') if actual else 'bg-[#1C2330] border-[rgba(255,255,255,0.06)]' }}">
-                <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background: {{ driver.colour if driver else '#3A4455' }}"></span>
-                <span class="text-xs text-[#F0F2F5] truncate leading-tight">{{ pick.split(' ')[-1] }}</span>
-                {% if actual and match %}
+                <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background: {{ driver.colour }}"></span>
+                <span class="text-xs text-[#F0F2F5] truncate leading-tight">{{ driver.acronym }}</span>
+                {% if match %}
                 <svg class="shrink-0 ml-auto" width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2.5 6l2.5 2.5 4.5-5" stroke="#22c55e" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
                 {% elif actual %}
                 <svg class="shrink-0 ml-auto" width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M3 3l6 6M9 3l-6 6" stroke="#E8002D" stroke-width="1.5" stroke-linecap="round" /></svg>
                 {% endif %}
               </div>
               <!-- Actual (if different) -->
-              {% if actual and not match and actual_driver %}
+              {% if actual and not match %}
               <div class="flex items-center gap-1.5 px-2">
-                <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background: {{ actual_driver.colour }}"></span>
-                <span class="text-[10px] text-[#8A95A3] truncate">{{ actual.split(' ')[-1] }}</span>
+                <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background: {{ actual.colour }}"></span>
+                <span class="text-[10px] text-[#8A95A3] truncate">{{ actual.acronym }}</span>
               </div>
               {% endif %}
             </div>
@@ -145,6 +217,12 @@
         </div>
         {% endfor %}
       </div>
+      {% else %}
+      <div class="px-5 py-10 text-center">
+        <p class="text-[#8A95A3] text-sm">No past predictions yet.</p>
+        <p class="text-[#3A4455] text-xs mt-1">Races you predict will appear here once they are scored.</p>
+      </div>
+      {% endif %}
     {% endcall %}
 
   </div>

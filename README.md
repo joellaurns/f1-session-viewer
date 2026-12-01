@@ -50,6 +50,24 @@ TOTP code can't be replayed. Codes are accepted with one 30-second step of clock
 sign-up is kept in the database for ten minutes, so it also survives a restart or a different worker
 process.
 
+## Podium predictions
+
+Signed-in users see the real next race from the OpenF1 calendar (or the live/finished race during a
+weekend) and pick a podium of three different drivers. Each pick is stored in SQLite as a driver
+number, one prediction per user per race weekend, and can be edited until the Race session starts.
+Once the race starts the prediction is locked, so submitting an edit afterwards is rejected even if
+the form is still open in a browser.
+
+When a race has a classification, OpenF1's `session_result` is used to award points:
+
+- **25** — all three picks are in the exact podium positions (`correct`)
+- **15** — at least two picks finish on the podium (`partial`)
+- **10** — one pick finishes on the podium (`partial`)
+- **0** — no picks on the podium (`incorrect`)
+
+The page shows the user's scored history and total points. The next race and driver lineup come from
+the same OpenF1 API, so there is no hard-coded calendar or driver list to update each season.
+
 ## Deploying (EduCloud and similar hosts)
 
 Managed hosts commonly put a reverse proxy in front of Flask, run several worker processes, expose

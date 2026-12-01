@@ -3,6 +3,7 @@ import re
 import secrets
 import tempfile
 import time
+from datetime import datetime, timezone
 from functools import wraps
 
 import requests
@@ -183,9 +184,9 @@ class OpenF1Error(Exception):
 _cache = {}  # historical data never changes, so cache every response
 
 
-def openf1(path, retries=3, delay=0.8, **params):
+def openf1(path, retries=3, delay=0.8, nocache=False, **params):
     key = (path, tuple(sorted(params.items())))
-    if key in _cache:
+    if key in _cache and not nocache:
         return _cache[key]
 
     for attempt in range(retries + 1):
@@ -199,12 +200,15 @@ def openf1(path, retries=3, delay=0.8, **params):
             time.sleep(delay * 2 ** attempt)
             continue
         if res.status_code == 404:  # OpenF1 answers 404 when a query matches nothing
-            _cache[key] = []
+            if not nocache:
+                _cache[key] = []
             return []
         if not res.ok:
             raise OpenF1Error(f"OpenF1 {res.status_code}: {res.reason}")
-        _cache[key] = res.json()
-        return _cache[key]
+        data = res.json()
+        if not nocache:
+            _cache[key] = data
+        return data
     raise OpenF1Error("Request failed after retries.")
 
 
@@ -215,6 +219,236 @@ def get_meetings(year):
 def get_race_session(meeting_key):
     sessions = openf1("/sessions", meeting_key=meeting_key, session_name="Race")
     return sessions[0] if sessions else None
+
+
+# ── Predictions data ─────────────────────────────────────────────────────────
+# The prediction page works against the real OpenF1 calendar: the next race is
+# whatever the calendar says is next, and history is scored from the actual
+# classification of each completed Grand Prix.
+
+_season_races_cache = {}
+_driver_cache = {}
+_podium_cache = {}
+
+
+def _parse_dt(value):
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def get_season_races(year):
+    """Return every non-testing Grand Prix race weekend for a season."""
+    year = int(year)
+    if year in _season_races_cache:
+        return _season_races_cache[year]
+
+    meetings = openf1("/meetings", year=year)
+    sessions = openf1("/sessions", year=year)
+    meetings_by_key = {m.get("meeting_key"): m for m in meetings}
+
+    races = []
+    for session in sessions:
+        if (session.get("session_name") or "") != "Race":
+            continue
+        meeting = meetings_by_key.get(session.get("meeting_key"))
+        if not meeting or meeting.get("is_cancelled"):
+            continue
+        name = meeting.get("meeting_name") or ""
+        if "test" in name.lower():
+            continue
+        start = _parse_dt(session.get("date_start"))
+        if start is None:
+            continue
+        races.append(
+            {
+                "meeting_key": meeting["meeting_key"],
+                "meeting_name": name or "Grand Prix",
+                "year": meeting.get("year") or year,
+                "session_key": session["session_key"],
+                "start": start,
+                "end": _parse_dt(session.get("date_end")),
+            }
+        )
+
+    races.sort(key=lambda race: race["start"])
+    if races:
+        _season_races_cache[year] = races
+    return races
+
+
+def get_prediction_races():
+    """Races for the current season, falling back a year during the off-season."""
+    year = datetime.now(timezone.utc).year
+    races = get_season_races(year)
+    if not races:
+        races = get_season_races(year - 1)
+    return races
+
+
+def choose_prediction_race(races, now=None):
+    """Pick the race to show: live, then next, then the latest completed one."""
+    now = now or datetime.now(timezone.utc)
+    for race in races:
+        if race["start"] <= now and (race["end"] is None or now <= race["end"]):
+            return race, "live"
+    for race in races:
+        if race["start"] > now:
+            return race, "upcoming"
+    past = [race for race in races if race["start"] <= now]
+    if past:
+        return past[-1], "finished"
+    return (races[0], "upcoming") if races else (None, None)
+
+
+def _normalize_driver(driver):
+    first = (driver.get("first_name") or "").strip()
+    last = (driver.get("last_name") or "").strip()
+    if last.isupper():
+        last = last.title()
+    if first.isupper():
+        first = first.title()
+    name = f"{first} {last}".strip() or (driver.get("full_name") or "").strip()
+    number = driver.get("driver_number")
+    if not name and number is not None:
+        name = f"Driver #{number}"
+
+    colour = (driver.get("team_colour") or "").strip()
+    if colour and not colour.startswith("#"):
+        colour = f"#{colour}"
+
+    return {
+        "number": number,
+        "name": name,
+        "team": driver.get("team_name") or "",
+        "colour": colour or "#3A4455",
+        "acronym": driver.get("name_acronym") or (last[:3].upper() if last else ""),
+    }
+
+
+def get_session_drivers(session_key):
+    if not session_key:
+        return []
+    if session_key in _driver_cache:
+        return _driver_cache[session_key]
+    drivers = [
+        _normalize_driver(driver)
+        for driver in openf1("/drivers", session_key=session_key)
+    ]
+    drivers = [driver for driver in drivers if driver["number"] is not None]
+    if drivers:
+        _driver_cache[session_key] = drivers
+    return drivers
+
+
+def get_driver_directory(races):
+    """Number → driver lookup built from the newest race with a known lineup."""
+    for race in reversed(races):
+        try:
+            drivers = get_session_drivers(race["session_key"])
+        except OpenF1Error:
+            drivers = []
+        if drivers:
+            return {driver["number"]: driver for driver in drivers}
+    return {}
+
+
+def _driver_info(number, directory):
+    if number is None:
+        return {"number": None, "name": "—", "team": "", "colour": "#3A4455", "acronym": "—"}
+    driver = directory.get(number)
+    if driver:
+        return driver
+    return {
+        "number": number,
+        "name": f"Driver #{number}",
+        "team": "",
+        "colour": "#3A4455",
+        "acronym": f"#{number}",
+    }
+
+
+def get_podium(session_key):
+    """Return {1: driver_number, 2: ..., 3: ...} once a race has a result."""
+    if not session_key:
+        return {}
+    if session_key in _podium_cache:
+        return _podium_cache[session_key]
+
+    rows = openf1("/session_result", session_key=session_key, nocache=True)
+    podium = {}
+    for row in rows:
+        position = row.get("position")
+        number = row.get("driver_number")
+        if position in (1, 2, 3) and number is not None:
+            podium[int(position)] = number
+    if len(podium) == 3:
+        _podium_cache[session_key] = podium
+    return podium
+
+
+def score_picks(picks, podium):
+    """Existing app scoring: 25 exact, 15 for 2+ podium drivers, 10 for 1."""
+    if not podium or len(podium) < 3:
+        return None, "locked"
+
+    actual = [podium.get(1), podium.get(2), podium.get(3)]
+    exact = sum(1 for pick, finish in zip(picks, actual) if pick == finish)
+    on_podium = len(set(picks) & {number for number in actual if number is not None})
+
+    if exact == 3:
+        return 25, "correct"
+    if on_podium >= 2:
+        return 15, "partial"
+    if on_podium == 1:
+        return 10, "partial"
+    return 0, "incorrect"
+
+
+def build_prediction_history(user_id, races, now=None):
+    now = now or datetime.now(timezone.utc)
+    races_by_meeting = {race["meeting_key"]: race for race in races}
+    directory = get_driver_directory(races)
+
+    history = []
+    for prediction in auth.list_predictions(user_id):
+        race = races_by_meeting.get(prediction["meeting_key"])
+        # Upcoming races belong in the card at the top, not in the history.
+        if not race or race["start"] > now:
+            continue
+
+        picks = [prediction["p1"], prediction["p2"], prediction["p3"]]
+        try:
+            podium = get_podium(race["session_key"])
+        except OpenF1Error:
+            podium = {}
+        points, status = score_picks(picks, podium)
+
+        history.append(
+            {
+                "meeting_key": race["meeting_key"],
+                "grand_prix": race["meeting_name"],
+                "year": race["year"],
+                "status": status,
+                "points": points,
+                "picks": [_driver_info(number, directory) for number in picks],
+                "actual": (
+                    [_driver_info(podium.get(position), directory) for position in (1, 2, 3)]
+                    if podium
+                    else None
+                ),
+                "start": race["start"],
+            }
+        )
+
+    history.sort(key=lambda item: item["start"], reverse=True)
+    return history
 
 
 _results_cache = {}
@@ -526,48 +760,6 @@ def logout():
 
 # ── Predictions ───────────────────────────────────────────────────────────────
 
-DRIVERS = [
-    {"name": "Max Verstappen",    "team": "Red Bull Racing", "colour": "#3671C6"},
-    {"name": "Liam Lawson",       "team": "Red Bull Racing", "colour": "#3671C6"},
-    {"name": "Lewis Hamilton",    "team": "Ferrari",         "colour": "#E8002D"},
-    {"name": "Charles Leclerc",   "team": "Ferrari",         "colour": "#E8002D"},
-    {"name": "George Russell",    "team": "Mercedes",        "colour": "#27F4D2"},
-    {"name": "Kimi Antonelli",    "team": "Mercedes",        "colour": "#27F4D2"},
-    {"name": "Lando Norris",      "team": "McLaren",         "colour": "#FF8000"},
-    {"name": "Oscar Piastri",     "team": "McLaren",         "colour": "#FF8000"},
-    {"name": "Fernando Alonso",   "team": "Aston Martin",    "colour": "#229971"},
-    {"name": "Lance Stroll",      "team": "Aston Martin",    "colour": "#229971"},
-    {"name": "Carlos Sainz",      "team": "Williams",        "colour": "#64C4FF"},
-    {"name": "Alexander Albon",   "team": "Williams",        "colour": "#64C4FF"},
-    {"name": "Pierre Gasly",      "team": "Alpine",          "colour": "#FF87BC"},
-    {"name": "Jack Doohan",       "team": "Alpine",          "colour": "#FF87BC"},
-    {"name": "Yuki Tsunoda",      "team": "Racing Bulls",    "colour": "#6692FF"},
-    {"name": "Isack Hadjar",      "team": "Racing Bulls",    "colour": "#6692FF"},
-    {"name": "Nico Hülkenberg",   "team": "Kick Sauber",     "colour": "#52E252"},
-    {"name": "Gabriel Bortoleto", "team": "Kick Sauber",     "colour": "#52E252"},
-    {"name": "Esteban Ocon",      "team": "Haas",            "colour": "#B6BABD"},
-    {"name": "Oliver Bearman",    "team": "Haas",            "colour": "#B6BABD"},
-]
-DRIVERS_BY_NAME = {d["name"]: d for d in DRIVERS}
-
-# Sample history shown to every signed-in user
-PAST_PREDICTIONS = [
-    {"grand_prix": "Italian Grand Prix", "year": 2026, "status": "partial", "points": 15,
-     "picks": ["Lando Norris", "Charles Leclerc", "Oscar Piastri"],
-     "actual": ["Charles Leclerc", "Lando Norris", "George Russell"]},
-    {"grand_prix": "Belgian Grand Prix", "year": 2026, "status": "partial", "points": 10,
-     "picks": ["Max Verstappen", "Lando Norris", "Lewis Hamilton"],
-     "actual": ["Max Verstappen", "Oscar Piastri", "Lando Norris"]},
-    {"grand_prix": "Hungarian Grand Prix", "year": 2026, "status": "correct", "points": 25,
-     "picks": ["Lewis Hamilton", "Charles Leclerc", "Lando Norris"],
-     "actual": ["Lewis Hamilton", "Charles Leclerc", "Lando Norris"]},
-    {"grand_prix": "Austrian Grand Prix", "year": 2026, "status": "incorrect", "points": 0,
-     "picks": ["Max Verstappen", "George Russell", "Fernando Alonso"],
-     "actual": ["Lando Norris", "Oscar Piastri", "Lewis Hamilton"]},
-    {"grand_prix": "Dutch Grand Prix", "year": 2026, "status": "locked", "points": None,
-     "picks": ["Max Verstappen", "Lando Norris", "Charles Leclerc"], "actual": None},
-]
-
 # Status badge colours: dot, text, background, border
 BADGES = {
     "open":      ("Open",      "#22c55e", "#4ade80", "rgba(34,197,94,0.08)",  "rgba(34,197,94,0.2)"),
@@ -576,7 +768,7 @@ BADGES = {
     "partial":   ("Partial",   "#f97316", "#fb923c", "rgba(249,115,22,0.08)", "rgba(249,115,22,0.2)"),
     "incorrect": ("Incorrect", "#E8002D", "#f87171", "rgba(232,0,45,0.08)",   "rgba(232,0,45,0.2)"),
 }
-app.jinja_env.globals.update(BADGES=BADGES, DRIVERS_BY_NAME=DRIVERS_BY_NAME)
+app.jinja_env.globals.update(BADGES=BADGES)
 
 
 def login_required(fn):
@@ -591,36 +783,146 @@ def login_required(fn):
 @app.route("/predictions", methods=["GET", "POST"])
 @login_required
 def predictions():
-    picks = session.get("pick") or ["", "", ""]
+    user_id = session["user"]["id"]
+    now = datetime.now(timezone.utc)
     error = ""
+
+    try:
+        races = get_prediction_races()
+    except OpenF1Error:
+        return render_template(
+            "predictions.html",
+            race=None,
+            race_state=None,
+            race_label="Next Race",
+            locked=True,
+            submitted=False,
+            picks=[],
+            form_picks=["", "", ""],
+            driver_options=[],
+            drivers=[],
+            actual=None,
+            current_status="locked",
+            error="Could not load the race calendar from OpenF1. Please try again shortly.",
+            history=[],
+            total_points=0,
+        )
+
+    race, race_state = choose_prediction_race(races, now)
+    directory = get_driver_directory(races)
+
+    drivers = []
+    if race:
+        try:
+            drivers = get_session_drivers(race["session_key"])
+        except OpenF1Error:
+            drivers = []
+        if not drivers:
+            drivers = list(directory.values())
+
+    locked = bool(race) and (race_state in {"live", "finished"} or now >= race["start"])
+    prediction = auth.get_prediction(user_id, race["meeting_key"]) if race else None
     editing = request.method == "POST" or "edit" in request.args
 
-    if request.method == "POST":
-        picks = [request.form.get(f"p{i}", "") for i in (1, 2, 3)]
-        if not all(picks):
+    submitted_picks = []
+    if request.method == "POST" and error == "":
+        raw_picks = [request.form.get(f"p{i}", "").strip() for i in (1, 2, 3)]
+        parsed = []
+        for value in raw_picks:
+            try:
+                parsed.append(int(value))
+            except (TypeError, ValueError):
+                parsed.append(None)
+        submitted_picks = raw_picks
+
+        if not race:
+            error = "There is no race open for predictions right now."
+        elif locked:
+            error = "Predictions for this race are closed."
+        elif not all(number is not None for number in parsed):
             error = "Select a driver for each position."
-        elif len(set(picks)) < 3:
+        elif len(set(parsed)) < 3:
             error = "Each position must be a different driver."
-        elif not all(p in DRIVERS_BY_NAME for p in picks):
+        elif drivers and not all(number in {d["number"] for d in drivers} for number in parsed):
             error = "Unknown driver."
         else:
-            session["pick"] = picks
+            auth.save_prediction(
+                user_id,
+                race["meeting_key"],
+                race["session_key"],
+                parsed[0],
+                parsed[1],
+                parsed[2],
+            )
             return redirect(url_for("predictions"))
 
-    history = list(PAST_PREDICTIONS)
-    if session.get("pick"):
-        history.insert(0, {"grand_prix": "Singapore Grand Prix", "year": 2026, "status": "open",
-                           "points": None, "picks": session["pick"], "actual": None})
+    if request.method == "POST" and error:
+        form_picks = submitted_picks
+    elif prediction:
+        form_picks = [str(prediction["p1"]), str(prediction["p2"]), str(prediction["p3"])]
+    else:
+        form_picks = ["", "", ""]
+
+    picks_display = []
+    if prediction:
+        picks_display = [_driver_info(number, directory) for number in (prediction["p1"], prediction["p2"], prediction["p3"])]
+    elif request.method == "POST" and error:
+        picks_display = [
+            _driver_info(int(value), directory) if value.isdigit() else _driver_info(None, directory)
+            for value in submitted_picks
+        ]
+
+    actual = None
+    current_status = "open"
+    current_points = None
+    if race and locked:
+        try:
+            podium = get_podium(race["session_key"])
+        except OpenF1Error:
+            podium = {}
+        if podium:
+            if prediction:
+                current_points, current_status = score_picks(
+                    [prediction["p1"], prediction["p2"], prediction["p3"]], podium
+                )
+            else:
+                current_status = "locked"
+            actual = [_driver_info(podium.get(position), directory) for position in (1, 2, 3)]
+        else:
+            current_status = "locked"
+
+    try:
+        history = build_prediction_history(user_id, races, now)
+    except OpenF1Error:
+        history = []
+
+    # The race in the card above is not repeated in the history list.
+    if race:
+        history = [item for item in history if item["meeting_key"] != race["meeting_key"]]
 
     return render_template(
         "predictions.html",
-        drivers=DRIVERS,
-        driver_options=[{"value": d["name"], "label": d["name"]} for d in DRIVERS],
-        picks=picks,
-        submitted=bool(session.get("pick")) and not editing,
+        race=race,
+        race_state=race_state,
+        race_label=(
+            "Next Race" if race_state == "upcoming"
+            else "Current Race" if race_state == "live"
+            else "Latest Race"
+        ),
+        locked=locked,
+        submitted=bool(prediction) and (not editing or locked),
+        picks=picks_display,
+        form_picks=form_picks,
+        driver_options=[
+            {"value": str(driver["number"]), "label": driver["name"]} for driver in drivers
+        ],
+        drivers=drivers,
+        actual=actual,
+        current_status=current_status,
+        current_points=current_points,
         error=error,
         history=history,
-        total_points=sum(p["points"] or 0 for p in history),
+        total_points=sum(item["points"] or 0 for item in history) + (current_points or 0),
     )
 
 

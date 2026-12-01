@@ -124,6 +124,18 @@ CREATE TABLE IF NOT EXISTS pending_signups (
     secret TEXT NOT NULL,
     expires REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS predictions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    meeting_key INTEGER NOT NULL,
+    race_session_key INTEGER NOT NULL,
+    p1 INTEGER NOT NULL,
+    p2 INTEGER NOT NULL,
+    p3 INTEGER NOT NULL,
+    submitted_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE (user_id, meeting_key)
+);
 """
 
 
@@ -260,6 +272,73 @@ def _save_user(user):
             ),
         )
         conn.commit()
+
+
+# ── Podium predictions ───────────────────────────────────────────────────────
+# One prediction per user per race weekend. Drivers are stored as numbers so a
+# later name/team change on OpenF1 cannot break an existing entry.
+
+def _row_to_prediction(row):
+    return {
+        "id": row["id"],
+        "user_id": row["user_id"],
+        "meeting_key": row["meeting_key"],
+        "race_session_key": row["race_session_key"],
+        "p1": row["p1"],
+        "p2": row["p2"],
+        "p3": row["p3"],
+        "submitted_at": row["submitted_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def get_prediction(user_id, meeting_key):
+    try:
+        user_id = int(user_id)
+        meeting_key = int(meeting_key)
+    except (TypeError, ValueError):
+        return None
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT * FROM predictions WHERE user_id = ? AND meeting_key = ?",
+            (user_id, meeting_key),
+        ).fetchone()
+    return _row_to_prediction(row) if row else None
+
+
+def save_prediction(user_id, meeting_key, race_session_key, p1, p2, p3):
+    now = time.time()
+    with closing(_connect()) as conn:
+        conn.execute(
+            "INSERT INTO predictions "
+            "(user_id, meeting_key, race_session_key, p1, p2, p3, submitted_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (user_id, meeting_key) DO UPDATE SET "
+            "race_session_key = excluded.race_session_key, "
+            "p1 = excluded.p1, p2 = excluded.p2, p3 = excluded.p3, "
+            "updated_at = excluded.updated_at",
+            (user_id, meeting_key, race_session_key, p1, p2, p3, now, now),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM predictions WHERE user_id = ? AND meeting_key = ?",
+            (user_id, meeting_key),
+        ).fetchone()
+    return _row_to_prediction(row)
+
+
+def list_predictions(user_id):
+    try:
+        user_id = int(user_id)
+    except (TypeError, ValueError):
+        return []
+    with closing(_connect()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM predictions WHERE user_id = ? "
+            "ORDER BY submitted_at DESC, id DESC",
+            (user_id,),
+        ).fetchall()
+    return [_row_to_prediction(row) for row in rows]
 
 
 # ── Password policy ───────────────────────────────────────────────────────────
