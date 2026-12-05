@@ -629,9 +629,8 @@ def api_results(session_key):
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
-# Accounts are in memory for now (auth.py): accounts and password checks are
-# scaffolding, but the password policy and the TOTP second factor are real and
-# work with Microsoft Authenticator.
+# Accounts are stored in PostgreSQL (auth.py). Password storage is still
+# plaintext scaffolding; password policy and TOTP enrollment remain unchanged.
 
 def display_name(email):
     return re.sub(r"\b\w", lambda m: m.group().upper(), email.split("@")[0].replace(".", " ").replace("_", " "))

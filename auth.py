@@ -1,6 +1,6 @@
-"""Authentication internals: password policy, SQLite-backed accounts, and TOTP.
+"""Authentication internals: password policy, PostgreSQL-backed accounts, and TOTP.
 
-Accounts and pending sign-ups are stored in SQLite so they are shared by every
+Accounts and pending sign-ups are stored in PostgreSQL so they are shared by every
 worker process and survive restarts. Passwords are still compared as-is; that
 is deliberate scaffolding, and swapping in security.py's Argon2id hashing is
 the next step (the call sites in app.py are already shaped for it).
@@ -16,12 +16,13 @@ import hmac
 import os
 import re
 import secrets
-import sqlite3
 import struct
-import tempfile
 import time
 from contextlib import closing
 from urllib.parse import quote, urlencode
+
+import psycopg
+from psycopg.rows import dict_row
 
 # Password policy — NIST SP 800-63B: 8 characters is acceptable when MFA is
 # enabled, 15 when it is not. The maximum must be at least 64; we allow 128.
@@ -54,153 +55,32 @@ def valid_email(value):
     return len(value) <= 254 and bool(EMAIL_RE.match(value))
 
 
-# ── Accounts (SQLite-backed so every worker sees the same data) ──────────────
-# A cloud host may run the app in several processes and may restart it. Keeping
-# users and unfinished sign-ups in a process-local dict made sign-up
-# verification (and later logins) randomly fail whenever a request landed on a
-# different worker. A tiny SQLite file shared by all workers fixes that without
-# needing an external service.
-#
-# TODO: the stored password is still the plaintext scaffolding used by this
-# project. Replace it with security.hash_password() once the Vault pepper is
-# available in every environment.
-
-_DB_PATH = None
+# ── Accounts (PostgreSQL-backed) ──────────────────────────────────────────────
+# Tables are created separately by f1_migrator. The runtime account f1_app
+# only performs the operations granted in Stage 1. No automatic DDL or fallback.
+# TODO: replace plaintext password scaffolding using security.py before real use.
 
 
-def _usable_path(path):
-    # SQLite's :memory: database disappears with its connection; use a fresh
-    # per-process temp file instead so the usual open/close per request works.
-    if path == ":memory:":
-        return os.path.join(
-            tempfile.gettempdir(),
-            f"f1-session-viewer-auth-memory-{os.getpid()}-{time.time_ns()}.sqlite3",
-        )
-    return path
-
-
-def _default_db_path():
-    configured = os.environ.get("AUTH_DB")
-    if configured:
-        return _usable_path(configured)
-    instance = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instance")
-    try:
-        os.makedirs(instance, exist_ok=True)
-        if not os.access(instance, os.W_OK):
-            raise OSError
-        return os.path.join(instance, "auth.sqlite3")
-    except OSError:
-        # Read-only application directory (common on managed hosts).
-        return os.path.join(tempfile.gettempdir(), "f1-session-viewer-auth.sqlite3")
-
-
-def _connect(path=None):
-    global _DB_PATH
-    if path is None:
-        if _DB_PATH is None:
-            _DB_PATH = _default_db_path()
-        path = _DB_PATH
-    conn = sqlite3.connect(path, timeout=10)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 10000")
-    return conn
-
-
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT NOT NULL UNIQUE,
-    password TEXT NOT NULL,
-    totp_secret TEXT NOT NULL,
-    mfa_enabled INTEGER NOT NULL DEFAULT 1,
-    failed_attempts INTEGER NOT NULL DEFAULT 0,
-    locked_until REAL,
-    last_totp_counter INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS pending_signups (
-    token TEXT PRIMARY KEY,
-    email TEXT NOT NULL,
-    password TEXT NOT NULL,
-    secret TEXT NOT NULL,
-    expires REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS predictions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    meeting_key INTEGER NOT NULL,
-    race_session_key INTEGER NOT NULL,
-    p1 INTEGER NOT NULL,
-    p2 INTEGER NOT NULL,
-    p3 INTEGER NOT NULL,
-    submitted_at REAL NOT NULL,
-    updated_at REAL NOT NULL,
-    UNIQUE (user_id, meeting_key)
-);
-"""
-
-
-def init_db(path=None):
-    """Create the auth tables and optionally use a specific database file."""
-    global _DB_PATH
-    explicit = path or os.environ.get("AUTH_DB")
-    if explicit:
-        # An explicitly configured path is authoritative: create its parent
-        # directory, but do not silently move the data elsewhere if it fails.
-        _DB_PATH = _usable_path(explicit)
-        directory = os.path.dirname(os.path.abspath(_DB_PATH))
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        candidates = [_DB_PATH]
-    else:
-        _DB_PATH = _default_db_path()
-        candidates = [_DB_PATH]
-        # The default location can be read-only on managed hosts; fall back to
-        # the temp directory rather than failing at import time.
-        fallback = os.path.join(tempfile.gettempdir(), "f1-session-viewer-auth.sqlite3")
-        if _DB_PATH != fallback:
-            candidates.append(fallback)
-
-    last_error = None
-    for candidate in candidates:
-        for attempt in range(6):
-            try:
-                with closing(_connect(candidate)) as conn:
-                    conn.executescript(_SCHEMA)
-                    # WAL is nicer for multiple workers but not supported by
-                    # every container filesystem; SQLite still works without it.
-                    try:
-                        conn.execute("PRAGMA journal_mode=WAL")
-                    except sqlite3.OperationalError:
-                        pass
-                    conn.commit()
-                _DB_PATH = candidate
-                return
-            except sqlite3.OperationalError as exc:
-                last_error = exc
-                message = str(exc).lower()
-                if "locked" in message or "busy" in message:
-                    if attempt == 5:
-                        raise
-                    time.sleep(0.2 * (attempt + 1))
-                    continue
-                # Only fall back when the location itself is unusable; a
-                # transient lock must not split workers onto different DBs.
-                if not any(
-                    marker in message
-                    for marker in ("unable to open database", "readonly", "read-only")
-                ):
-                    raise
-                break
-    raise last_error
+def _connect():
+    """Open a connection to the separately provisioned PostgreSQL database."""
+    dsn = os.environ.get("DATABASE_URL")
+    if not dsn:
+        raise RuntimeError("DATABASE_URL is not configured")
+    return psycopg.connect(
+        dsn,
+        row_factory=dict_row,
+        connect_timeout=10,
+        sslmode="verify-full",
+        gssencmode="disable",
+    )
 
 
 def check_database():
-    """Raise if the auth database is not readable *and* writable."""
+    """Check that the pre-created health table is readable and writable."""
     with closing(_connect()) as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS _health (id INTEGER)")
+        conn.execute("SELECT id FROM _health LIMIT 1").fetchone()
         conn.execute("INSERT INTO _health (id) VALUES (1)")
-        conn.execute("DELETE FROM _health")
-        conn.commit()
+        conn.rollback()
     return "ok"
 
 
@@ -225,13 +105,13 @@ def get_user(user_id):
     except (TypeError, ValueError):
         return None
     with closing(_connect()) as conn:
-        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        row = conn.execute("SELECT * FROM users WHERE id = %s", (user_id,)).fetchone()
     return _row_to_user(row) if row else None
 
 
 def get_user_by_email(email):
     with closing(_connect()) as conn:
-        row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        row = conn.execute("SELECT * FROM users WHERE email = %s", (email,)).fetchone()
     return _row_to_user(row) if row else None
 
 
@@ -240,12 +120,12 @@ def create_user(email, password, totp_secret):
         with closing(_connect()) as conn:
             cursor = conn.execute(
                 "INSERT INTO users (email, password, totp_secret, mfa_enabled) "
-                "VALUES (?, ?, ?, 1)",
+                "VALUES (%s, %s, %s, 1) RETURNING id",
                 (email, password, totp_secret),
             )
+            user_id = cursor.fetchone()["id"]
             conn.commit()
-            user_id = cursor.lastrowid
-    except sqlite3.IntegrityError as exc:
+    except psycopg.errors.UniqueViolation as exc:
         raise EmailTaken(email) from exc
     return {
         "id": user_id,
@@ -262,8 +142,8 @@ def create_user(email, password, totp_secret):
 def _save_user(user):
     with closing(_connect()) as conn:
         conn.execute(
-            "UPDATE users SET failed_attempts = ?, locked_until = ?, "
-            "last_totp_counter = ? WHERE id = ?",
+            "UPDATE users SET failed_attempts = %s, locked_until = %s, "
+            "last_totp_counter = %s WHERE id = %s",
             (
                 user["failed_attempts"],
                 user["locked_until"],
@@ -300,7 +180,7 @@ def get_prediction(user_id, meeting_key):
         return None
     with closing(_connect()) as conn:
         row = conn.execute(
-            "SELECT * FROM predictions WHERE user_id = ? AND meeting_key = ?",
+            "SELECT * FROM predictions WHERE user_id = %s AND meeting_key = %s",
             (user_id, meeting_key),
         ).fetchone()
     return _row_to_prediction(row) if row else None
@@ -312,7 +192,7 @@ def save_prediction(user_id, meeting_key, race_session_key, p1, p2, p3):
         conn.execute(
             "INSERT INTO predictions "
             "(user_id, meeting_key, race_session_key, p1, p2, p3, submitted_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
             "ON CONFLICT (user_id, meeting_key) DO UPDATE SET "
             "race_session_key = excluded.race_session_key, "
             "p1 = excluded.p1, p2 = excluded.p2, p3 = excluded.p3, "
@@ -321,7 +201,7 @@ def save_prediction(user_id, meeting_key, race_session_key, p1, p2, p3):
         )
         conn.commit()
         row = conn.execute(
-            "SELECT * FROM predictions WHERE user_id = ? AND meeting_key = ?",
+            "SELECT * FROM predictions WHERE user_id = %s AND meeting_key = %s",
             (user_id, meeting_key),
         ).fetchone()
     return _row_to_prediction(row)
@@ -334,7 +214,7 @@ def list_predictions(user_id):
         return []
     with closing(_connect()) as conn:
         rows = conn.execute(
-            "SELECT * FROM predictions WHERE user_id = ? "
+            "SELECT * FROM predictions WHERE user_id = %s "
             "ORDER BY submitted_at DESC, id DESC",
             (user_id,),
         ).fetchall()
@@ -540,12 +420,12 @@ def clear_failures(user):
 # ── Sign-up in progress ──────────────────────────────────────────────────────
 # Kept server-side, keyed by a random token in the signed session cookie, so
 # the password never travels back to the browser. Sign-ups that never finish
-# expire after PENDING_TTL. Stored in SQLite so a verification request can be
+# expire after PENDING_TTL. Stored in PostgreSQL so a verification request can be
 # handled by a different worker than the one that started the sign-up.
 
 def _prune_pending():
     with closing(_connect()) as conn:
-        conn.execute("DELETE FROM pending_signups WHERE expires <= ?", (time.time(),))
+        conn.execute("DELETE FROM pending_signups WHERE expires <= %s", (time.time(),))
         conn.commit()
 
 
@@ -564,7 +444,7 @@ def start_pending_signup(email, password):
     with closing(_connect()) as conn:
         conn.execute(
             "INSERT INTO pending_signups (token, email, password, secret, expires) "
-            "VALUES (?, ?, ?, ?, ?)",
+            "VALUES (%s, %s, %s, %s, %s)",
             (token, email, password, generate_totp_secret(), time.time() + PENDING_TTL),
         )
         conn.commit()
@@ -577,7 +457,7 @@ def get_pending_signup(token):
     _prune_pending()
     with closing(_connect()) as conn:
         row = conn.execute(
-            "SELECT * FROM pending_signups WHERE token = ?", (token,)
+            "SELECT * FROM pending_signups WHERE token = %s", (token,)
         ).fetchone()
     return _pending_row(row) if row else None
 
@@ -588,12 +468,9 @@ def pop_pending_signup(token):
     _prune_pending()
     with closing(_connect()) as conn:
         row = conn.execute(
-            "SELECT * FROM pending_signups WHERE token = ?", (token,)
+            "SELECT * FROM pending_signups WHERE token = %s", (token,)
         ).fetchone()
         if row:
-            conn.execute("DELETE FROM pending_signups WHERE token = ?", (token,))
+            conn.execute("DELETE FROM pending_signups WHERE token = %s", (token,))
             conn.commit()
     return _pending_row(row) if row else None
-
-
-init_db()

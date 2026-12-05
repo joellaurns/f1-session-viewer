@@ -5,11 +5,26 @@ A small Flask app: Jinja templates, a sprinkle of vanilla JavaScript, no build s
 
 ## Run it
 
+The PostgreSQL version requires the existing Stage 1 database and tables (`users`,
+`pending_signups`, `predictions`, `_health`) provisioned by the database administrator.
+The application does not create tables. Set `DATABASE_URL` before making database requests.
+For example, on the application VM (adjust host, address and certificate path to match your setup):
+
+```bash
+export DATABASE_URL="host=f1-db.internal hostaddr=10.0.2.10 port=5432 dbname=f1_session_viewer user=f1_app sslrootcert=$HOME/.postgresql/root.crt"
+```
+
+Configure the trusted CA and a restricted PostgreSQL password file (`~/.pgpass`, mode 0600)
+separately. Do not commit credentials. The driver requires verified TLS for TCP connections.
+Use `GET /healthz` to check the database; it reports `ok: false` on failure.
+Until Stage 5 security work is completed, use isolated testing with disposable dummy accounts only:
+passwords and TOTP secrets are still stored in plaintext.
+
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-flask --app app run --debug
+flask --app app run --host 127.0.0.1
 ```
 
 Then open http://127.0.0.1:5000.
@@ -20,16 +35,15 @@ On Debian/Ubuntu you may first need `sudo apt install python3-venv`.
 
 ```
 app.py             routes, OpenF1 client (with retries + caching), auth flow, predictions
-auth.py            password policy, SQLite-backed accounts, TOTP enrolment/verification
+auth.py            password policy, PostgreSQL-backed accounts, TOTP enrolment/verification
 templates/         Jinja pages (_ui.html holds the shared buttons, inputs, badges)
 static/            style.css and one small script per page
-requirements.txt   Flask, requests, segno (QR codes)
+requirements.txt   Python dependencies, including Psycopg 3
 ```
 
 ## Authentication
 
-Accounts and unfinished sign-ups are stored in a small SQLite database (`instance/auth.sqlite3` by
-default, or `AUTH_DB`). That means they survive restarts and are shared by every worker process, so
+Accounts and unfinished sign-ups are stored in the dedicated PostgreSQL database (`DATABASE_URL`). That means they survive restarts and are shared by every worker process, so
 the sign-up verification step works even when the host runs more than one process. Passwords are
 still compared as-is; swapping in `security.py`'s Argon2id hashing is the next step. Every account
 must enrol a TOTP authenticator before it is created — **Microsoft Authenticator** works out of the
@@ -53,7 +67,7 @@ process.
 ## Podium predictions
 
 Signed-in users see the real next race from the OpenF1 calendar (or the live/finished race during a
-weekend) and pick a podium of three different drivers. Each pick is stored in SQLite as a driver
+weekend) and pick a podium of three different drivers. Each pick is stored in PostgreSQL as a driver
 number, one prediction per user per race weekend, and can be edited until the Race session starts.
 Once the race starts the prediction is locked, so submitting an edit afterwards is rejected even if
 the form is still open in a browser.
@@ -79,8 +93,8 @@ the app under a path, or render the preview inside an iframe. The app now handle
 - The session cookie's `Secure` flag follows the request scheme. Force it with
   `SESSION_COOKIE_SECURE=1` (or `0`) if the proxy does not report HTTPS. On HTTPS the cookie is
   `SameSite=None; Secure` so the sign-up and 2FA redirects also work inside an HTTPS preview iframe.
-- Accounts and pending sign-ups live in SQLite, so they are shared across workers and survive
-  restarts. Set `AUTH_DB` to a writable path if the app directory is read-only.
+- Accounts and pending sign-ups live in PostgreSQL, so they are shared across workers and survive
+  restarts. Set `DATABASE_URL` and configure the trusted database CA and password file.
 - `SECRET_KEY` is used when set. Otherwise a key is generated once in
   `instance/secret_key` (or `SECRET_KEY_FILE`) so every worker and restart signs cookies the same way.
 - `python app.py` binds `0.0.0.0:$PORT` (`HOST`/`PORT` override the defaults) for hosts that start the
