@@ -1,9 +1,7 @@
 """Authentication internals: password policy, PostgreSQL-backed accounts, and TOTP.
 
 Accounts and pending sign-ups are stored in PostgreSQL so they are shared by every
-worker process and survive restarts. Passwords are still compared as-is; that
-is deliberate scaffolding, and swapping in security.py's Argon2id hashing is
-the next step (the call sites in app.py are already shaped for it).
+worker process and survive restarts. Passwords are hashed and TOTP secrets encrypted using security.py.
 
 The second factor is a standard TOTP secret, which Microsoft Authenticator
 (and any other authenticator app) enrols by scanning the otpauth:// URI we
@@ -23,6 +21,8 @@ from urllib.parse import quote, urlencode
 
 import psycopg
 from psycopg.rows import dict_row
+
+import security
 
 # Password policy — NIST SP 800-63B: 8 characters is acceptable when MFA is
 # enabled, 15 when it is not. The maximum must be at least 64; we allow 128.
@@ -58,7 +58,7 @@ def valid_email(value):
 # ── Accounts (PostgreSQL-backed) ──────────────────────────────────────────────
 # Tables are created separately by f1_migrator. The runtime account f1_app
 # only performs the operations granted in Stage 1. No automatic DDL or fallback.
-# TODO: replace plaintext password scaffolding using security.py before real use.
+# Password hashes and encrypted TOTP secrets use the existing TEXT columns.
 
 
 def _connect():
@@ -89,7 +89,7 @@ def _row_to_user(row):
         "id": row["id"],
         "email": row["email"],
         "password": row["password"],
-        "totp_secret": row["totp_secret"],
+        "totp_secret": security.decrypt_secret(row["totp_secret"]),
         "mfa_enabled": bool(row["mfa_enabled"]),
         "failed_attempts": row["failed_attempts"],
         "locked_until": row["locked_until"],
@@ -116,12 +116,15 @@ def get_user_by_email(email):
 
 
 def create_user(email, password, totp_secret):
+    # password is already hashed by start_pending_signup. Never hash it twice.
+    if not password.startswith("$argon2id$"):
+        raise ValueError("Expected an Argon2id password hash")
     try:
         with closing(_connect()) as conn:
             cursor = conn.execute(
                 "INSERT INTO users (email, password, totp_secret, mfa_enabled) "
                 "VALUES (%s, %s, %s, 1) RETURNING id",
-                (email, password, totp_secret),
+                (email, password, security.encrypt_secret(totp_secret)),
             )
             user_id = cursor.fetchone()["id"]
             conn.commit()
@@ -277,12 +280,12 @@ def password_policy_errors(password, mfa_enabled, email=""):
 def verify_password(user, password):
     if not password or len(password) > PASSWORD_MAX:
         return False
-    return hmac.compare_digest(user["password"], password)
+    return security.verify_password(user["password"], password)
 
 
 def burn_password_check(password):
     """Spend a little time for unknown accounts (timing defence)."""
-    hmac.compare_digest((password or "")[:PASSWORD_MAX], secrets.token_urlsafe(16))
+    security.burn_password_check((password or "")[:PASSWORD_MAX])
 
 
 # ── TOTP ──────────────────────────────────────────────────────────────────────
@@ -433,7 +436,7 @@ def _pending_row(row):
     return {
         "email": row["email"],
         "password": row["password"],
-        "secret": row["secret"],
+        "secret": security.decrypt_secret(row["secret"]),
         "expires": row["expires"],
     }
 
@@ -445,7 +448,8 @@ def start_pending_signup(email, password):
         conn.execute(
             "INSERT INTO pending_signups (token, email, password, secret, expires) "
             "VALUES (%s, %s, %s, %s, %s)",
-            (token, email, password, generate_totp_secret(), time.time() + PENDING_TTL),
+            (token, email, security.hash_password(password),
+             security.encrypt_secret(generate_totp_secret()), time.time() + PENDING_TTL),
         )
         conn.commit()
     return token, get_pending_signup(token)

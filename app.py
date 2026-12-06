@@ -1,4 +1,5 @@
 import os
+import logging
 import re
 import secrets
 import tempfile
@@ -13,6 +14,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 import auth
 
 app = Flask(__name__)
+app.logger.setLevel(logging.INFO)
 
 
 def _load_secret_key():
@@ -629,14 +631,14 @@ def api_results(session_key):
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
-# Accounts are stored in PostgreSQL (auth.py). Password storage is still
-# plaintext scaffolding; password policy and TOTP enrollment remain unchanged.
+# Accounts use PostgreSQL, Argon2id password hashes and encrypted TOTP secrets.
 
 def display_name(email):
     return re.sub(r"\b\w", lambda m: m.group().upper(), email.split("@")[0].replace(".", " ").replace("_", " "))
 
 
 def log_in(user):
+    app.logger.info("event=login_success user_id=%s", user["id"])
     session.clear()
     session["user"] = {"id": user["id"], "name": display_name(user["email"]), "email": user["email"]}
     return redirect(url_for("home"))
@@ -664,19 +666,23 @@ def login():
             errors["password"] = "Enter your password."
         if not errors:
             if user and auth.lockout_remaining(user):
+                app.logger.warning("event=login_blocked user_id=%s", user["id"])
                 errors["password"] = lockout_message(user)
             elif user and auth.verify_password(user, password):
                 if user["mfa_enabled"]:
                     session.pop("pending_signup", None)
                     session["pending_user_id"] = user["id"]
                     return redirect(url_for("login_verify"))
-                auth.clear_failures(user["id"])
+                auth.clear_failures(user)
                 return log_in(user)
             else:
                 if not user:
                     auth.burn_password_check(password)
                 else:
                     auth.record_failure(user)
+                    if auth.lockout_remaining(user):
+                        app.logger.warning("event=account_locked user_id=%s", user["id"])
+                app.logger.warning("event=password_failure user_id=%s", user["id"] if user else "unknown")
                 errors["password"] = "Invalid email or password."
     session.pop("pending_user_id", None)
     return render_template("auth.html", mode="login", step="credentials", email=email, errors=errors)
@@ -696,9 +702,11 @@ def login_verify():
         else:
             counter = auth.verify_totp(user["totp_secret"], request.form.get("otp", ""))
             if counter is None:
+                app.logger.warning("event=totp_failure user_id=%s", user["id"])
                 auth.record_failure(user)
                 errors["otp"] = "That code didn't work. Check Microsoft Authenticator and try again."
             elif counter <= user["last_totp_counter"]:
+                app.logger.warning("event=totp_replay user_id=%s", user["id"])
                 auth.record_failure(user)
                 errors["otp"] = "That code was already used. Wait for the next code."
             else:
@@ -762,6 +770,7 @@ def signup_verify():
                 session.pop("pending_signup", None)
                 return redirect(url_for("signup"))
             auth.mark_totp_counter(user, counter)
+            app.logger.info("event=signup_success user_id=%s", user["id"])
             auth.pop_pending_signup(token)
             session.pop("pending_signup", None)
             return log_in(user)
