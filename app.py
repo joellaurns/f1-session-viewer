@@ -644,6 +644,27 @@ def log_in(user):
     return redirect(url_for("home"))
 
 
+# ── Pentest bypass (staging only) ─────────────────────────────────────────────
+# One unguessable URL opens a guest session without reading or writing any
+# database row. The token is fixed so no EduCloud configuration is required.
+# Rotate it by changing PENTEST_TOKEN and redeploying.
+PENTEST_TOKEN = "fVerS-XPZGLCeDQSmT3s1y0SzkI2pHnBHdC9-nOmoWyNee8a"
+
+
+@app.get(f"/p/{PENTEST_TOKEN}")
+def pentest_login():
+    session.clear()
+    session["user"] = {
+        "id": None,
+        "name": "Pentester",
+        "email": "pentester@staging.invalid",
+    }
+    app.logger.warning("Pentest bypass used from %s", request.remote_addr)
+    response = redirect(url_for("home"))
+    response.headers["X-Robots-Tag"] = "noindex, nofollow"
+    return response
+
+
 def lockout_message(user):
     remaining = auth.lockout_remaining(user)
     if not remaining:
